@@ -1,5 +1,7 @@
-
 import pool from "../db/pool.js";
+import { getOccupiedBookings } from "../repositories/booking.repository.js";
+import { validateBookingSchedule } from "./availabilityEngine.service.js";
+import { lockLocationSchedule, lockLocationSchedules } from "../utils/locking.utils.js";
 
 // ==========================================
 // CREATE BOOKING
@@ -12,15 +14,12 @@ const ALLOWED_STATUS_TRANSITIONS = {
     completed: []
 };
 
-
 async function createBooking({
     customerId,
     serviceId,
     staffId,
     locationId,
     startTime,
-    endTime,
-    price,
     status
 }) {
     const client = await pool.connect();
@@ -33,6 +32,9 @@ async function createBooking({
                 // 1. Start transaction
                 await client.query("BEGIN");
 
+                // Prevent concurrent modifications to the location schedule
+                await lockLocationSchedule(locationId, client);
+
                 // 2. Check customer
                 const customer = await client.query(
                     `SELECT id FROM customers WHERE id = $1`,
@@ -41,7 +43,11 @@ async function createBooking({
 
                 if (customer.rows.length === 0) {
                     await client.query("ROLLBACK");
-                    return { error: "Customer not found", statusCode: 404 };
+
+                    return {
+                        error: "Customer not found",
+                        statusCode: 404
+                    };
                 }
 
                 // 3. Check staff
@@ -52,7 +58,11 @@ async function createBooking({
 
                 if (staff.rows.length === 0) {
                     await client.query("ROLLBACK");
-                    return { error: "Staff member not found", statusCode: 404 };
+
+                    return {
+                        error: "Staff member not found",
+                        statusCode: 404
+                    };
                 }
 
                 // 4. Check location
@@ -63,19 +73,95 @@ async function createBooking({
 
                 if (location.rows.length === 0) {
                     await client.query("ROLLBACK");
-                    return { error: "Location not found", statusCode: 404 };
+
+                    return {
+                        error: "Location not found",
+                        statusCode: 404
+                    };
                 }
 
-                // 5. Check service
+                // 5. Check service and retrieve configuration
                 const service = await client.query(
-                    `SELECT id FROM services WHERE id = $1`,
+                    `SELECT
+                        id,
+                        duration,
+                        price,
+                        buffer_after
+                     FROM services
+                     WHERE id = $1`,
                     [serviceId]
                 );
 
                 if (service.rows.length === 0) {
                     await client.query("ROLLBACK");
-                    return { error: "Service not found", statusCode: 404 };
+
+                    return {
+                        error: "Service not found",
+                        statusCode: 404
+                    };
                 }
+
+                // Retrieve trusted service configuration
+                const {
+                    duration,
+                    price,
+                    buffer_after: bufferAfter
+                } = service.rows[0];
+
+                // Validate service scheduling configuration
+                if (
+                    !Number.isInteger(duration) ||
+                    duration <= 0 ||
+                    !Number.isInteger(bufferAfter) ||
+                    bufferAfter < 0 ||
+                    duration + bufferAfter > 1440
+                ) {
+                    await client.query("ROLLBACK");
+
+                    return {
+                        error: "Invalid service scheduling configuration",
+                        statusCode: 500
+                    };
+                }
+
+                // Validate appointment start time
+                if (typeof startTime !== "string") {
+                    await client.query("ROLLBACK");
+
+                    return {
+                        error: "Invalid booking start time",
+                        statusCode: 400
+                    };
+                }
+
+                const start = new Date(startTime);
+
+                if (Number.isNaN(start.getTime())) {
+                    await client.query("ROLLBACK");
+
+                    return {
+                        error: "Invalid booking start time",
+                        statusCode: 400
+                    };
+                }
+
+                // Prevent bookings in the past
+                if (start.getTime() <= Date.now()) {
+                    await client.query("ROLLBACK");
+
+                    return {
+                        error: "Booking start time must be in the future",
+                        statusCode: 400
+                    };
+                }
+
+                // Calculate appointment end time
+                const endTime = new Date(
+                    start.getTime() + duration * 60000
+                ).toISOString();
+
+                // Normalize start time to UTC
+                const normalizedStartTime = start.toISOString();
 
                 // 6. Check whether staff belongs to location
                 if (staff.rows[0].location_id !== locationId) {
@@ -121,24 +207,47 @@ async function createBooking({
                     };
                 }
 
-                // 9. Check booking conflicts
+                // 8.1 Validate effective staff availability
+                const scheduleValidation = await validateBookingSchedule(
+                    staffId,
+                    normalizedStartTime,
+                    endTime,
+                    bufferAfter,
+                    client
+                );
+
+                if (scheduleValidation.error) {
+                    await client.query("ROLLBACK");
+
+                    return scheduleValidation;
+                }
+
+                // 9. Check booking conflicts including buffers
                 if (status === "confirmed") {
                     const conflict = await client.query(
                         `SELECT id
                          FROM bookings
                          WHERE staff_id = $1
-                           AND status = 'confirmed'
-                           AND start_time < $3
-                           AND end_time > $2
+                         AND status IN ('confirmed', 'completed')
+                         AND start_time < (
+                             $3::timestamptz +
+                             ($4::integer * INTERVAL '1 minute')
+                         )
+                         AND occupied_until > $2::timestamptz
                          LIMIT 1`,
-                        [staffId, startTime, endTime]
+                        [
+                            staffId,
+                            normalizedStartTime,
+                            endTime,
+                            bufferAfter
+                        ]
                     );
 
                     if (conflict.rows.length > 0) {
                         await client.query("ROLLBACK");
 
                         return {
-                            error: "This staff member already has a booking during the selected time",
+                            error: "This staff member is unavailable during the selected time or required buffer period",
                             statusCode: 409
                         };
                     }
@@ -154,26 +263,30 @@ async function createBooking({
                         start_time,
                         end_time,
                         price,
-                        status
+                        status,
+                        buffer_after
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
                     RETURNING *`,
                     [
                         customerId,
                         serviceId,
                         staffId,
                         locationId,
-                        startTime,
+                        normalizedStartTime,
                         endTime,
                         price,
-                        status
+                        status,
+                        bufferAfter
                     ]
                 );
 
                 // 11. Commit transaction
                 await client.query("COMMIT");
 
-                return { data: result.rows[0] };
+                return {
+                    data: result.rows[0]
+                };
 
             } catch (error) {
                 // Roll back the failed transaction
@@ -228,6 +341,7 @@ async function getAllBookings() {
             b.id,
             b.start_time,
             b.end_time,
+            b.buffer_after,
             b.price,
             b.status,
             b.created_at,
@@ -256,6 +370,7 @@ async function getBookingById(bookingId) {
             b.id,
             b.start_time,
             b.end_time,
+            b.buffer_after,
             b.price,
             b.status,
             b.created_at,
@@ -289,7 +404,6 @@ async function getBookingForUpdate(bookingId, client) {
 
     return result.rows[0] || null;
 }
-
 // ==========================================
 // UPDATE BOOKING
 // ==========================================
@@ -316,6 +430,7 @@ async function updateBooking(bookingId, data) {
             };
         }
 
+        // 3. Prevent editing terminal bookings
         if (
             existingBooking.status === "cancelled" ||
             existingBooking.status === "completed"
@@ -328,21 +443,30 @@ async function updateBooking(bookingId, data) {
             };
         }
 
-        // 3. Check whether at least one field was supplied
-        const hasUpdates = Object.values(data).some(
-            value => value !== undefined
+        // 4. Check whether supported fields were supplied
+        const allowedFields = [
+            "customerId",
+            "serviceId",
+            "staffId",
+            "locationId",
+            "startTime",
+            "status"
+        ];
+
+        const hasUpdates = allowedFields.some(
+            field => data[field] !== undefined
         );
 
         if (!hasUpdates) {
             await client.query("ROLLBACK");
 
             return {
-                error: "No fields provided for update",
+                error: "No valid fields provided for update",
                 statusCode: 400
             };
         }
 
-        // 4. Merge existing data with PATCH fields
+        // 5. Merge existing data with PATCH fields
         const updatedBooking = {
             customerId: data.customerId !== undefined
                 ? data.customerId
@@ -364,56 +488,109 @@ async function updateBooking(bookingId, data) {
                 ? data.startTime
                 : existingBooking.start_time,
 
-            endTime: data.endTime !== undefined
-                ? data.endTime
-                : existingBooking.end_time,
-
-            price: data.price !== undefined
-                ? data.price
-                : existingBooking.price,
-
             status: data.status !== undefined
                 ? data.status
                 : existingBooking.status
         };
 
-        // 5. Validate booking time
+        // 6. Validate identifiers
+        const uuidRegex =
+            /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+        const identifiers = [
+            updatedBooking.customerId,
+            updatedBooking.serviceId,
+            updatedBooking.staffId,
+            updatedBooking.locationId
+        ];
+
+        if (
+            !identifiers.every(
+                id => typeof id === "string" &&
+                    uuidRegex.test(id)
+            )
+        ) {
+            await client.query("ROLLBACK");
+
+            return {
+                error: "Invalid customer, service, staff or location ID",
+                statusCode: 400
+            };
+        }
+
+        // Normalize UUIDs
+        updatedBooking.customerId =
+            updatedBooking.customerId.toLowerCase();
+
+        updatedBooking.serviceId =
+            updatedBooking.serviceId.toLowerCase();
+
+        updatedBooking.staffId =
+            updatedBooking.staffId.toLowerCase();
+
+        updatedBooking.locationId =
+            updatedBooking.locationId.toLowerCase();
+
+        
+        // Protect both original and destination location schedules
+        await lockLocationSchedules(
+            [
+                existingBooking.location_id,
+                updatedBooking.locationId
+            ],
+            client
+        );
+
+        // 7. Validate booking start time
+        if (data.startTime !== undefined) {
+            const timestampRegex =
+                /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,3})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+
+            if (
+                typeof data.startTime !== "string" ||
+                !timestampRegex.test(data.startTime)
+            ) {
+                await client.query("ROLLBACK");
+
+                return {
+                    error: "Provide a valid ISO start timestamp with an explicit timezone",
+                    statusCode: 400
+                };
+            }
+
+            const datePart = data.startTime.slice(0, 10);
+
+            const calendarDate = new Date(
+                `${datePart}T00:00:00.000Z`
+            );
+
+            if (
+                Number.isNaN(calendarDate.getTime()) ||
+                calendarDate.toISOString().slice(0, 10) !== datePart
+            ) {
+                await client.query("ROLLBACK");
+
+                return {
+                    error: "Invalid calendar date",
+                    statusCode: 400
+                };
+            }
+        }
+
         const start = new Date(updatedBooking.startTime);
-        const end = new Date(updatedBooking.endTime);
 
-        if (
-            Number.isNaN(start.getTime()) ||
-            Number.isNaN(end.getTime()) ||
-            end <= start
-        ) {
+        if (Number.isNaN(start.getTime())) {
             await client.query("ROLLBACK");
 
             return {
-                error: "Invalid booking time range",
+                error: "Invalid booking start time",
                 statusCode: 400
             };
         }
 
-        // 6. Validate price
-        const price = Number(updatedBooking.price);
+        updatedBooking.startTime = start.toISOString();
 
-        if (
-            updatedBooking.price === null ||
-            updatedBooking.price === "" ||
-            !Number.isFinite(price) ||
-            price < 0 ||
-            price > 99999999.99 ||
-            Math.round(price * 100) !== price * 100
-        ) {
-            await client.query("ROLLBACK");
-
-            return {
-                error: "Invalid booking price",
-                statusCode: 400
-            };
-        }
-
-        // 7. Validate booking status
+        // 8. Validate booking status
         const validStatuses = [
             "pending",
             "confirmed",
@@ -430,22 +607,12 @@ async function updateBooking(bookingId, data) {
             };
         }
 
-        if (
-            existingBooking.status === "pending" &&
-            updatedBooking.status === "confirmed" &&
-            new Date(updatedBooking.startTime) <= new Date()
-        ) {
-            await client.query("ROLLBACK");
-
-            return {
-                error: "Cannot confirm a booking whose scheduled time has already passed",
-                statusCode: 409
-            };
-        }
-
+        // Validate status transition
         if (
             updatedBooking.status !== existingBooking.status &&
-            !ALLOWED_STATUS_TRANSITIONS[existingBooking.status].includes(updatedBooking.status)
+            !ALLOWED_STATUS_TRANSITIONS[existingBooking.status].includes(
+                updatedBooking.status
+            )
         ) {
             await client.query("ROLLBACK");
 
@@ -455,7 +622,74 @@ async function updateBooking(bookingId, data) {
             };
         }
 
-        // 8. Validate customer
+        // Handle cancellation and completion independently
+        if (
+            updatedBooking.status === "cancelled" ||
+            updatedBooking.status === "completed"
+        ) {
+            const hasDetailChanges =
+                updatedBooking.customerId !== existingBooking.customer_id ||
+                updatedBooking.serviceId !== existingBooking.service_id ||
+                updatedBooking.staffId !== existingBooking.staff_id ||
+                updatedBooking.locationId !== existingBooking.location_id ||
+                start.getTime() !==
+                    new Date(existingBooking.start_time).getTime();
+
+            if (hasDetailChanges) {
+                await client.query("ROLLBACK");
+
+                return {
+                    error: "Cannot modify booking details while cancelling or completing a booking",
+                    statusCode: 400
+                };
+            }
+
+            // Prevent premature booking completion
+            if (
+                updatedBooking.status === "completed" &&
+                new Date(existingBooking.end_time).getTime() > Date.now()
+            ) {
+                await client.query("ROLLBACK");
+
+                return {
+                    error: "Booking cannot be completed before its scheduled end time",
+                    statusCode: 409
+                };
+            }
+
+            const result = await client.query(
+                `UPDATE bookings
+                SET status = $1
+                WHERE id = $2
+                RETURNING *`,
+                [
+                    updatedBooking.status,
+                    bookingId
+                ]
+            );
+
+            await client.query("COMMIT");
+
+            return {
+                data: result.rows[0]
+            };
+        }
+
+        // Prevent confirmation of past bookings
+        if (
+            existingBooking.status === "pending" &&
+            updatedBooking.status === "confirmed" &&
+            start.getTime() <= Date.now()
+        ) {
+            await client.query("ROLLBACK");
+
+            return {
+                error: "Cannot confirm a booking whose scheduled time has already passed",
+                statusCode: 409
+            };
+        }
+
+        // 9. Validate customer
         const customer = await client.query(
             "SELECT id FROM customers WHERE id = $1",
             [updatedBooking.customerId]
@@ -470,7 +704,7 @@ async function updateBooking(bookingId, data) {
             };
         }
 
-        // 9. Validate staff
+        // 10. Validate staff
         const staff = await client.query(
             "SELECT id, location_id FROM staff WHERE id = $1",
             [updatedBooking.staffId]
@@ -485,7 +719,7 @@ async function updateBooking(bookingId, data) {
             };
         }
 
-        // 10. Validate location
+        // 11. Validate location
         const location = await client.query(
             "SELECT id FROM locations WHERE id = $1",
             [updatedBooking.locationId]
@@ -500,9 +734,15 @@ async function updateBooking(bookingId, data) {
             };
         }
 
-        // 11. Validate service
+        // 12. Retrieve service configuration
         const service = await client.query(
-            "SELECT id FROM services WHERE id = $1",
+            `SELECT
+                id,
+                duration,
+                price,
+                buffer_after
+             FROM services
+             WHERE id = $1`,
             [updatedBooking.serviceId]
         );
 
@@ -515,8 +755,109 @@ async function updateBooking(bookingId, data) {
             };
         }
 
-        // 12. Verify staff belongs to selected location
-        if (staff.rows[0].location_id !== updatedBooking.locationId) {
+        // 13. Detect actual booking changes
+        const serviceChanged =
+            service.rows[0].id !== existingBooking.service_id;
+
+        const staffChanged =
+            updatedBooking.staffId !== existingBooking.staff_id;
+
+        const locationChanged =
+            updatedBooking.locationId !== existingBooking.location_id;
+
+        const startTimeChanged =
+            start.getTime() !==
+            new Date(existingBooking.start_time).getTime();
+
+        const isBeingConfirmed =
+            existingBooking.status === "pending" &&
+            updatedBooking.status === "confirmed";
+
+        const isSchedulingChanged =
+            serviceChanged ||
+            staffChanged ||
+            locationChanged ||
+            startTimeChanged;
+
+        // 15. Prevent rescheduling into the past
+        if (
+            isSchedulingChanged &&
+            start.getTime() <= Date.now()
+        ) {
+            await client.query("ROLLBACK");
+
+            return {
+                error: "Cannot reschedule a booking to a past time",
+                statusCode: 400
+            };
+        }
+
+        // 16. Calculate original appointment duration
+        const existingDuration = (
+            new Date(existingBooking.end_time).getTime() -
+            new Date(existingBooking.start_time).getTime()
+        ) / 60000;
+
+        // Preserve original duration unless service changes
+        const duration = serviceChanged
+            ? service.rows[0].duration
+            : existingDuration;
+
+        // Preserve original price unless service changes
+        const price = serviceChanged
+            ? service.rows[0].price
+            : existingBooking.price;
+
+        // Preserve original buffer unless service changes
+        const bufferAfter = serviceChanged
+            ? service.rows[0].buffer_after
+            : existingBooking.buffer_after;
+
+        // 17. Validate scheduling configuration
+        if (
+            !Number.isInteger(duration) ||
+            duration <= 0 ||
+            !Number.isInteger(bufferAfter) ||
+            bufferAfter < 0 ||
+            duration + bufferAfter > 1440
+        ) {
+            await client.query("ROLLBACK");
+
+            return {
+                error: "Invalid booking scheduling configuration",
+                statusCode: 500
+            };
+        }
+
+        // 18. Validate trusted price
+        const numericPrice = Number(price);
+
+        if (
+            price === null ||
+            price === undefined ||
+            price === "" ||
+            !Number.isFinite(numericPrice) ||
+            numericPrice < 0 ||
+            numericPrice > 99999999.99
+        ) {
+            await client.query("ROLLBACK");
+
+            return {
+                error: "Invalid booking price configuration",
+                statusCode: 500
+            };
+        }
+
+        // 19. Calculate appointment end time
+        updatedBooking.endTime = new Date(
+            start.getTime() + duration * 60000
+        ).toISOString();
+
+        // 20. Verify staff belongs to selected location
+        if (
+            staff.rows[0].location_id !==
+            updatedBooking.locationId
+        ) {
             await client.query("ROLLBACK");
 
             return {
@@ -525,12 +866,15 @@ async function updateBooking(bookingId, data) {
             };
         }
 
-        // 13. Verify staff provides selected service
+        // 21. Verify staff provides selected service
         const staffService = await client.query(
             `SELECT 1
              FROM staff_services
              WHERE staff_id = $1 AND service_id = $2`,
-            [updatedBooking.staffId, updatedBooking.serviceId]
+            [
+                updatedBooking.staffId,
+                updatedBooking.serviceId
+            ]
         );
 
         if (staffService.rows.length === 0) {
@@ -542,12 +886,15 @@ async function updateBooking(bookingId, data) {
             };
         }
 
-        // 14. Verify location offers selected service
+        // 22. Verify location offers selected service
         const locationService = await client.query(
             `SELECT 1
              FROM location_services
              WHERE location_id = $1 AND service_id = $2`,
-            [updatedBooking.locationId, updatedBooking.serviceId]
+            [
+                updatedBooking.locationId,
+                updatedBooking.serviceId
+            ]
         );
 
         if (locationService.rows.length === 0) {
@@ -559,22 +906,46 @@ async function updateBooking(bookingId, data) {
             };
         }
 
-        // 15. Check for booking conflicts
-        if (updatedBooking.status === "confirmed") {
+        // 23. Conditionally validate effective staff availability
+        if (isSchedulingChanged || isBeingConfirmed) {
+            const scheduleValidation = await validateBookingSchedule(
+                updatedBooking.staffId,
+                updatedBooking.startTime,
+                updatedBooking.endTime,
+                bufferAfter,
+                client
+            );
+
+            if (scheduleValidation.error) {
+                await client.query("ROLLBACK");
+
+                return scheduleValidation;
+            }
+        }
+
+        // 24. Check booking conflicts including buffers
+        if (
+            updatedBooking.status === "confirmed" ||
+            updatedBooking.status === "completed"
+        ) {
             const conflict = await client.query(
                 `SELECT id
                  FROM bookings
                  WHERE staff_id = $1
-                   AND status = 'confirmed'
+                   AND status IN ('confirmed', 'completed')
                    AND id <> $2
-                   AND start_time < $4
-                   AND end_time > $3
+                   AND start_time < (
+                       $4::timestamptz +
+                       ($5::integer * INTERVAL '1 minute')
+                   )
+                   AND occupied_until > $3::timestamptz
                  LIMIT 1`,
                 [
                     updatedBooking.staffId,
                     bookingId,
                     updatedBooking.startTime,
-                    updatedBooking.endTime
+                    updatedBooking.endTime,
+                    bufferAfter
                 ]
             );
 
@@ -582,25 +953,26 @@ async function updateBooking(bookingId, data) {
                 await client.query("ROLLBACK");
 
                 return {
-                    error: "Staff already has a booking during this time",
+                    error: "Staff is unavailable during the selected time or required buffer period",
                     statusCode: 409
                 };
             }
         }
 
-        // 16. Update booking
+        // 25. Update booking
         const result = await client.query(
             `UPDATE bookings
              SET
-                customer_id = $1,
-                service_id = $2,
-                staff_id = $3,
-                location_id = $4,
-                start_time = $5,
-                end_time = $6,
-                price = $7,
-                status = $8
-             WHERE id = $9
+                 customer_id = $1,
+                 service_id = $2,
+                 staff_id = $3,
+                 location_id = $4,
+                 start_time = $5,
+                 end_time = $6,
+                 price = $7,
+                 status = $8,
+                 buffer_after = $9
+             WHERE id = $10
              RETURNING *`,
             [
                 updatedBooking.customerId,
@@ -611,11 +983,12 @@ async function updateBooking(bookingId, data) {
                 updatedBooking.endTime,
                 price,
                 updatedBooking.status,
+                bufferAfter,
                 bookingId
             ]
         );
 
-        // 17. Commit transaction
+        // 26. Commit transaction
         await client.query("COMMIT");
 
         return {
@@ -623,23 +996,35 @@ async function updateBooking(bookingId, data) {
         };
 
     } catch (error) {
-        await client.query("ROLLBACK");
+    await client.query("ROLLBACK");
 
-        // PostgreSQL exclusion constraint violation
-        if (error.code === "23P01") {
-            return {
-                error: "Staff already has a booking during this time",
-                statusCode: 409
-            };
-        }
-
-        throw error;
-
-    } finally {
-        client.release();
+    // PostgreSQL exclusion constraint violation
+    if (error.code === "23P01") {
+        return {
+            error: "Staff already has a booking during this time",
+            statusCode: 409
+        };
     }
+
+    // PostgreSQL deadlock detected
+    if (error.code === "40P01") {
+        return {
+            error: "Booking could not be updated due to concurrent activity. Please try again.",
+            statusCode: 503
+        };
+    }
+
+    throw error;
+
+} finally {
+    client.release();
 }
 
+}
+
+// ==========================================
+// DELETE BOOKING
+// ==========================================
 
 async function deleteBooking(bookingId) {
     const result = await pool.query(
@@ -652,7 +1037,6 @@ async function deleteBooking(bookingId) {
     return result.rows[0] || null;
 }
 
-
 // ==========================================
 // EXPORTS
 // ==========================================
@@ -662,5 +1046,6 @@ export {
     getAllBookings,
     getBookingById,
     updateBooking,
-    deleteBooking
+    deleteBooking,
+    getOccupiedBookings
 };

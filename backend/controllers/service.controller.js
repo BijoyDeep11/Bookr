@@ -1,5 +1,11 @@
+import {
+    createService,
+    getServicesByOrganization,
+    getServiceById,
+    updateService,
+    deleteService
+} from "../services/service.service.js";
 
-import { createService, getServicesByOrganization, getServiceById, updateService, deleteService } from "../services/service.service.js";
 import { getOrganizationById } from "../services/organization.service.js";
 
 const uuidRegex =
@@ -12,7 +18,8 @@ async function createServiceController(req, res) {
         name,
         type,
         price,
-        duration
+        duration,
+        buffer_after = 0
     } = req.body ?? {};
 
     // Validate organization UUID
@@ -79,6 +86,17 @@ async function createServiceController(req, res) {
         });
     }
 
+    // Validate post-booking buffer
+    if (
+        !Number.isInteger(buffer_after) ||
+        buffer_after < 0 ||
+        buffer_after > 2147483647
+    ) {
+        return res.status(400).json({
+            message: "Buffer must be a non-negative integer within the supported range"
+        });
+    }
+
     // Verify organization exists
     const organization = await getOrganizationById(organizationId);
 
@@ -93,6 +111,7 @@ async function createServiceController(req, res) {
         type: type?.trim() ?? null,
         price: price ?? null,
         duration: duration ?? null,
+        buffer_after,
         organizationId
     });
 
@@ -101,7 +120,6 @@ async function createServiceController(req, res) {
         data: service
     });
 }
-
 
 
 async function getServicesByOrganizationController(req, res) {
@@ -170,7 +188,13 @@ async function getServiceByIdController(req, res) {
 async function updateServiceController(req, res) {
     const { organizationId, serviceId } = req.params;
 
-    const allowedFields = ["name", "type", "price", "duration"];
+    const allowedFields = [
+        "name",
+        "type",
+        "price",
+        "duration",
+        "buffer_after"
+    ];
 
     if (
         !uuidRegex.test(organizationId) ||
@@ -256,6 +280,20 @@ async function updateServiceController(req, res) {
         });
     }
 
+    // Validate post-booking buffer
+    if (
+        "buffer_after" in body &&
+        (
+            !Number.isInteger(body.buffer_after) ||
+            body.buffer_after < 0 ||
+            body.buffer_after > 2147483647
+        )
+    ) {
+        return res.status(400).json({
+            message: "Buffer must be a non-negative integer within the supported range"
+        });
+    }
+
     const updates = {};
 
     for (const field of suppliedFields) {
@@ -331,5 +369,9 @@ async function deleteServiceController(req, res) {
 
 
 export {
-    createServiceController, getServicesByOrganizationController, getServiceByIdController, updateServiceController, deleteServiceController
+    createServiceController,
+    getServicesByOrganizationController,
+    getServiceByIdController,
+    updateServiceController,
+    deleteServiceController
 };

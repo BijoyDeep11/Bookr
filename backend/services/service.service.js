@@ -1,4 +1,3 @@
-
 import pool from "../db/pool.js";
 
 async function createService({
@@ -6,6 +5,7 @@ async function createService({
     type,
     price,
     duration,
+    buffer_after = 0,
     organizationId
 }) {
     const result = await pool.query(
@@ -14,15 +14,17 @@ async function createService({
             type,
             price,
             duration,
+            buffer_after,
             organization_id
         )
-        VALUES ($1, $2, $3, $4, $5)
+        VALUES ($1, $2, $3, $4, $5, $6)
         RETURNING *;`,
         [
             name,
             type ?? null,
             price ?? null,
             duration ?? null,
+            buffer_after,
             organizationId
         ]
     );
@@ -93,7 +95,52 @@ async function deleteService(organizationId, serviceId) {
     return result.rows[0] ?? null;
 }
 
+const getServiceBookingConfig = async (staffId, serviceId) => {
+    const query = `
+        SELECT
+            s.id AS service_id,
+            s.name AS service_name,
+            s.duration,
+            s.buffer_after,
+            s.price,
+            st.id AS staff_id,
+            st.location_id,
+
+            EXISTS (
+                SELECT 1
+                FROM staff_services ss
+                WHERE ss.staff_id = st.id
+                AND ss.service_id = s.id
+            ) AS staff_provides_service,
+
+            EXISTS (
+                SELECT 1
+                FROM location_services ls
+                WHERE ls.location_id = st.location_id
+                AND ls.service_id = s.id
+            ) AS location_offers_service
+
+        FROM services s
+        CROSS JOIN staff st
+        WHERE s.id = $2
+        AND st.id = $1;
+    `;
+
+    const result = await pool.query(query, [
+        staffId,
+        serviceId
+    ]);
+
+    return result.rows[0] || null;
+};
+
+
 
 export {
-    createService, getServicesByOrganization, getServiceById, updateService, deleteService
+    createService,
+    getServicesByOrganization,
+    getServiceById,
+    updateService,
+    deleteService,
+    getServiceBookingConfig
 };

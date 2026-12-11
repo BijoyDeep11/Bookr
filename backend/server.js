@@ -5,6 +5,7 @@ import customerRouter from "./routes/customer.routes.js";
 import staffServiceRouter from "./routes/staffService.routes.js";
 import locationServiceRouter from "./routes/locationService.routes.js";
 import bookingRouter from "./routes/booking.routes.js";
+import businessHoursRoutes from "./routes/businessHours.routes.js";
 import errorMiddleware from "./middleware/error.middleware.js";
 
 const app = express();
@@ -15,6 +16,7 @@ app.use("/customers", customerRouter);
 app.use("/staff", staffServiceRouter);
 app.use("/locations", locationServiceRouter);
 app.use("/bookings", bookingRouter);
+app.use("/locations", businessHoursRoutes);
 
 app.use(errorMiddleware);
 
