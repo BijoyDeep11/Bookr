@@ -1,149 +1,232 @@
 import {
-    assignServiceToLocation, getServicesByLocation, getLocationsByService, updateLocationService, removeServiceFromLocation
+    assignServiceToLocation,
+    getServicesByLocation,
+    getLocationsByService,
+    updateLocationService,
+    removeServiceFromLocation
 } from "../services/locationService.service.js";
 
 const uuidRegex =
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-async function assignServiceToLocationController(req, res) {
-    const { locationId } = req.params;
-    const { serviceId } = req.body ?? {};
+const isValidId = (id) => {
+    return typeof id === "string" && uuidRegex.test(id);
+};
 
-    // Validate UUIDs
-    if (
-        !uuidRegex.test(locationId) ||
-        !uuidRegex.test(serviceId)
-    ) {
-        return res.status(400).json({
-            message: "Invalid location ID or service ID"
+
+// 1. Assign service to location
+
+async function assignServiceToLocationController(req, res, next) {
+    try {
+        const { locationId } = req.params;
+        const { serviceId } = req.body ?? {};
+
+        if (
+            !isValidId(locationId) ||
+            !isValidId(serviceId)
+        ) {
+            return res.status(400).json({
+                message: "Invalid location ID or service ID"
+            });
+        }
+
+        const result = await assignServiceToLocation(
+            locationId.toLowerCase(),
+            serviceId.toLowerCase()
+        );
+
+        if (result.error) {
+            return res.status(result.statusCode).json({
+                message: result.error
+            });
+        }
+
+        return res.status(201).json({
+            message: "Service assigned to location successfully",
+            data: result.data
         });
+
+    } catch (error) {
+        next(error);
     }
-
-    // Create assignment
-    const assignment = await assignServiceToLocation(
-        locationId,
-        serviceId
-    );
-
-    // Handle missing records or organization mismatch
-    if (!assignment) {
-        return res.status(404).json({
-            message: "Location or service not found, or they belong to different organizations"
-        });
-    }
-
-    return res.status(201).json({
-        message: "Service assigned to location successfully",
-        data: assignment
-    });
 }
 
 
-async function getServicesByLocationController(req, res) {
-    const { locationId } = req.params;
+// 2. Retrieve services by location
 
-    if (!uuidRegex.test(locationId)) {
-        return res.status(400).json({
-            message: "Invalid location ID"
+async function getServicesByLocationController(req, res, next) {
+    try {
+        const { locationId } = req.params;
+
+        if (!isValidId(locationId)) {
+            return res.status(400).json({
+                message: "Invalid location ID"
+            });
+        }
+
+        const services = await getServicesByLocation(
+            locationId.toLowerCase()
+        );
+
+        return res.status(200).json({
+            count: services.length,
+            data: services
         });
+
+    } catch (error) {
+        next(error);
     }
-
-    const services = await getServicesByLocation(locationId);
-
-    return res.status(200).json({
-        count: services.length,
-        data: services
-    });
 }
 
-async function getLocationsByServiceController(req, res) {
-    const { serviceId } = req.params;
 
-    if (!uuidRegex.test(serviceId)) {
-        return res.status(400).json({
-            message: "Invalid service ID"
+// 3. Retrieve locations by service
+
+async function getLocationsByServiceController(req, res, next) {
+    try {
+        const { serviceId } = req.params;
+
+        if (!isValidId(serviceId)) {
+            return res.status(400).json({
+                message: "Invalid service ID"
+            });
+        }
+
+        const locations = await getLocationsByService(
+            serviceId.toLowerCase()
+        );
+
+        return res.status(200).json({
+            count: locations.length,
+            data: locations
         });
+
+    } catch (error) {
+        next(error);
     }
-
-    const locations = await getLocationsByService(serviceId);
-
-    return res.status(200).json({
-        count: locations.length,
-        data: locations
-    });
 }
 
-async function updateLocationServiceController(req, res) {
-    const { locationId, serviceId } = req.params;
-    const { newLocationId, newServiceId } = req.body ?? {};
 
-    // Validate IDs
-    if (
-        !uuidRegex.test(locationId) ||
-        !uuidRegex.test(serviceId) ||
-        (newLocationId && !uuidRegex.test(newLocationId)) ||
-        (newServiceId && !uuidRegex.test(newServiceId))
-    ) {
-        return res.status(400).json({
-            message: "Invalid ID format"
+// 4. Update location-service assignment
+
+async function updateLocationServiceController(req, res, next) {
+    try {
+        const { locationId, serviceId } = req.params;
+        const updates = req.body;
+
+        if (
+            !isValidId(locationId) ||
+            !isValidId(serviceId)
+        ) {
+            return res.status(400).json({
+                message: "Invalid location ID or service ID"
+            });
+        }
+
+        if (
+            !updates ||
+            typeof updates !== "object" ||
+            Array.isArray(updates)
+        ) {
+            return res.status(400).json({
+                message: "Invalid request body"
+            });
+        }
+
+        const allowedFields = [
+            "newLocationId",
+            "newServiceId"
+        ];
+
+        const fields = Object.keys(updates);
+
+        if (
+            fields.length !== 1 ||
+            !allowedFields.includes(fields[0])
+        ) {
+            return res.status(400).json({
+                message: "Provide exactly one of newLocationId or newServiceId"
+            });
+        }
+
+        const { newLocationId, newServiceId } = updates;
+
+        if (!isValidId(updates[fields[0]])) {
+            return res.status(400).json({
+                message: "Invalid new location ID or service ID"
+            });
+        }
+
+        const result = await updateLocationService(
+            locationId.toLowerCase(),
+            serviceId.toLowerCase(),
+            (newLocationId ?? locationId).toLowerCase(),
+            (newServiceId ?? serviceId).toLowerCase()
+        );
+
+        if (result.error) {
+            return res.status(result.statusCode).json({
+                message: result.error,
+                ...(result.affectedBookings && {
+                    affectedBookings: result.affectedBookings
+                })
+            });
+        }
+
+        return res.status(200).json({
+            message: "Location-service assignment updated successfully",
+            data: result.data
         });
+
+    } catch (error) {
+        next(error);
     }
-
-    // Require exactly one new ID
-    if (Boolean(newLocationId) === Boolean(newServiceId)) {
-        return res.status(400).json({
-            message: "Provide exactly one of newLocationId or newServiceId"
-        });
-    }
-
-    const assignment = await updateLocationService(
-        locationId,
-        serviceId,
-        newLocationId ?? locationId,
-        newServiceId ?? serviceId
-    );
-
-    if (!assignment) {
-        return res.status(404).json({
-            message: "Assignment not found, or the new location and service do not belong to the same organization"
-        });
-    }
-
-    return res.status(200).json({
-        message: "Location-service assignment updated successfully",
-        data: assignment
-    });
 }
 
-async function removeServiceFromLocationController(req, res) {
-    const { locationId, serviceId } = req.params;
 
-    if (
-        !uuidRegex.test(locationId) ||
-        !uuidRegex.test(serviceId)
-    ) {
-        return res.status(400).json({
-            message: "Invalid location ID or service ID"
+// 5. Remove service from location
+
+async function removeServiceFromLocationController(req, res, next) {
+    try {
+        const { locationId, serviceId } = req.params;
+
+        if (
+            !isValidId(locationId) ||
+            !isValidId(serviceId)
+        ) {
+            return res.status(400).json({
+                message: "Invalid location ID or service ID"
+            });
+        }
+
+        const result = await removeServiceFromLocation(
+            locationId.toLowerCase(),
+            serviceId.toLowerCase()
+        );
+
+        if (result.error) {
+            return res.status(result.statusCode).json({
+                message: result.error,
+                ...(result.affectedBookings && {
+                    affectedBookings: result.affectedBookings
+                })
+            });
+        }
+
+        return res.status(200).json({
+            message: "Service removed from location successfully",
+            data: result.data
         });
+
+    } catch (error) {
+        next(error);
     }
-
-    const assignment = await removeServiceFromLocation(
-        locationId,
-        serviceId
-    );
-
-    if (!assignment) {
-        return res.status(404).json({
-            message: "Location-service assignment not found"
-        });
-    }
-
-    return res.status(200).json({
-        message: "Service removed from location successfully",
-        data: assignment
-    });
 }
+
 
 export {
-    assignServiceToLocationController, getServicesByLocationController, getLocationsByServiceController, updateLocationServiceController, removeServiceFromLocationController
+    assignServiceToLocationController,
+    getServicesByLocationController,
+    getLocationsByServiceController,
+    updateLocationServiceController,
+    removeServiceFromLocationController
 };
